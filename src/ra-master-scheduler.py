@@ -28,7 +28,6 @@ def get_japanese_holidays_in_range(start_year, start_month, end_year, end_month)
     """
     Return a set of date objects for Japanese holidays within the specified month range.
     """
-       
     holiday_set = set()
     for y in range(start_year, end_year + 1):
         jp_holidays = holidays.Japan(years=[y])
@@ -36,12 +35,6 @@ def get_japanese_holidays_in_range(start_year, start_month, end_year, end_month)
             if (datetime.date(start_year, start_month, 1) <= day <= _last_day_of_month(end_year, end_month)):
                 holiday_set.add(day)
     return holiday_set
-
-def _last_day_of_month(year, month):
-    """Return a date object of the last day of the given year/month."""
-    if month == 12:
-        return datetime.date(year, 12, 31)
-    return datetime.date(year, month + 1, 1) - datetime.timedelta(days=1)
 
 def generate_date_list(start_year, start_month, end_year, end_month):
     """
@@ -109,8 +102,6 @@ def plan_workdays_multiple_months(
 
         # If forced, then yes_no must be 1, otherwise up to feasibility
         if d in forced_days:
-            # If day is forced but also a weekend/holiday/disabled, likely infeasible.
-            # We'll let the solver handle or fail, but we can also do a quick check.
             if not feasible:
                 print(f"[!] Forced day {d} is not feasible (weekend/holiday/disabled). Could be infeasible.")
             yes_no_ub = 1
@@ -118,22 +109,18 @@ def plan_workdays_multiple_months(
             yes_no_ub = 1 if feasible else 0
         
         if not feasible:
-            # Create a normal binary variable
             yes_no[d] = pulp.LpVariable(f"yes_no_{var_name}", cat=pulp.LpBinary)
-
-            # Then force it to 0 via a constraint
             prob += (yes_no[d] == 0, f"ForceZero_{d}")
         else:
             yes_no[d] = pulp.LpVariable(f"yes_no_{var_name}", cat=pulp.LpBinary, upBound=1)
             
-        # Modify the hours variable to explicitly cap daily hours
         hours[d] = pulp.LpVariable(
             f"hours_{var_name}",
-            lowBound=0,  # Minimum hours: 0
-            upBound=14  # Maximum hours: 14
+            lowBound=0,
+            upBound=14
         )
 
-    # Constraint 1: Exactly 10 workdays per month
+    # Constraint 1: Exactly target workdays per month
     all_ym = sorted(list({(d.year, d.month) for d in date_list}))
     for (y, m) in all_ym:
         dates_in_month = [d for d in date_list if (d.year, d.month) == (y, m)]
@@ -143,13 +130,12 @@ def plan_workdays_multiple_months(
         )
 
     # Constraint 2: If yes_no[d] = 1, then hours[d] >= 7.75.
-    # If yes_no[d] = 0, then hours[d] = 0.
     for d in date_list:
         prob += (hours[d] >= 7.75 * yes_no[d], f"Min7_75_ifWorked_{d}")
-        prob += (hours[d] <= 14, f"Max14HoursIfWorked_{d}")  # Enforce 14-hour max
+        prob += (hours[d] <= 14, f"Max14HoursIfWorked_{d}")
         prob += (hours[d] <= 28 * yes_no[d], f"Zero_ifNotWorked_{d}")
 
-    # Constraint 2b: forced_days must be chosen (yes_no=1).
+    # Constraint 2b: forced_days must be chosen
     for fd in forced_days:
         prob += (yes_no[fd] == 1, f"ForcedDay_{fd}")
 
@@ -165,7 +151,18 @@ def plan_workdays_multiple_months(
 
     # Objective: sum of hours over entire range
     total_hours = pulp.lpSum([hours[d] for d in date_list])
-    prob.setObjective(total_hours)
+    
+    # BONUS: Favor Mondays
+    # A small weight (0.5) encourages the solver to pick Mondays to break ties,
+    # without breaking your 7-day or minimum hour rules.
+    monday_bonus = pulp.lpSum([20.0 * yes_no[d] for d in date_list if d.weekday() == 0])
+
+    if want_overtime:
+        # Maximize hours, and maximize Monday picks
+        prob.setObjective(total_hours + monday_bonus)
+    else:
+        # Minimize hours, but still maximize Monday picks (so we subtract the bonus)
+        prob.setObjective(total_hours - monday_bonus)
 
     # Solve
     status = prob.solve(pulp.PULP_CBC_CMD(msg=0))
@@ -184,100 +181,64 @@ def plan_workdays_multiple_months(
 
     return schedule
 
-import calendar
-import datetime
-
 def parse_short_date_input(line: str) -> set:
     """
     Parse user input like '2025-2-1,2,5,3-25,20,2026-1-15' into date objects.
-    Raises ValueError if any token is malformed or out of range.
     """
     tokens = [t.strip() for t in line.split(",") if t.strip()]
     result = set()
-
     current_year = None
     current_month = None
 
     for tok in tokens:
         parts = tok.split("-")
         if len(parts) == 3:
-            # format: YYYY-mm-dd
             y, m, d = parts
-            y_i = int(y)
-            m_i = int(m)
-            d_i = int(d)
-            # Validate
+            y_i, m_i, d_i = int(y), int(m), int(d)
             _check_valid_date(y_i, m_i, d_i)
-            current_year = y_i
-            current_month = m_i
+            current_year, current_month = y_i, m_i
             result.add(datetime.date(y_i, m_i, d_i))
-
         elif len(parts) == 2:
-            # Could be (year, month) or (month, day).
-            p1, p2 = parts
-            p1_i = int(p1)
-            p2_i = int(p2)
-            # Decide which is year vs month vs day
+            p1_i, p2_i = int(parts[0]), int(parts[1])
             if p1_i > 12:
-                # We interpret p1 as year, p2 as month => year-month
                 _check_year_month(p1_i, p2_i)
-                current_year = p1_i
-                current_month = p2_i
+                current_year, current_month = p1_i, p2_i
             else:
                 if current_year is None:
-                    # interpret p1 as year, p2 as month
                     _check_year_month(p1_i, p2_i)
-                    current_year = p1_i
-                    current_month = p2_i
+                    current_year, current_month = p1_i, p2_i
                 else:
-                    # interpret p1 as month, p2 as day => must have year
                     _check_valid_date(current_year, p1_i, p2_i)
                     current_month = p1_i
                     result.add(datetime.date(current_year, current_month, p2_i))
         elif len(parts) == 1:
-            # Just a day number?
             d_i = int(parts[0])
             if current_year is not None and current_month is not None:
                 _check_valid_date(current_year, current_month, d_i)
                 result.add(datetime.date(current_year, current_month, d_i))
             else:
-                # We have no prefix => error
                 raise ValueError(f"Cannot parse single day '{tok}' without a known prefix.")
         else:
             raise ValueError(f"Could not parse token '{tok}'")
-
     return result
 
 def _check_year_month(y: int, m: int):
-    """Raise ValueError if invalid year-month."""
-    if m < 1 or m > 12:
-        raise ValueError(f"Invalid month={m} (should be 1..12)")
-    if y < 1 or y > 9999:
-        raise ValueError(f"Invalid year={y}")
+    if m < 1 or m > 12: raise ValueError(f"Invalid month={m} (should be 1..12)")
+    if y < 1 or y > 9999: raise ValueError(f"Invalid year={y}")
 
 def _check_valid_date(y: int, m: int, d: int):
-    """Use datetime.date() to ensure validity or raise ValueError."""
-    datetime.date(y, m, d)  # Will raise ValueError if out of range
+    datetime.date(y, m, d)
 
 def safe_parse_short_date_input(prompt: str) -> set:
-    """
-    Prompt user repeatedly until they provide a valid short-date line or press Enter (returns empty set).
-    Any invalid token in the line => entire line is discarded => user re-prompts.
-    """
     while True:
         line = input(prompt).strip()
         if not line:
-            return set()  # empty => no dates
+            return set()
         try:
-            parsed = parse_short_date_input(line)
-            return parsed
+            return parse_short_date_input(line)
         except ValueError as e:
             print(f"Error parsing '{line}': {e}")
             print("Please re-enter the entire list of dates correctly.\n")
-
-
-
-# The combined display function:
 
 def display_schedule(
     schedule,
@@ -286,58 +247,36 @@ def display_schedule(
     disabled_days=None,
     forced_days=None
 ):
-    """
-    Prints:
-      1) A table of all dates with columns:
-         - Date
-         - WkDay
-         - Type  (weekend, holiday, forbidden, forced, working, free)
-         - Hours
-         - Sum_of_next_7d
-
-      2) A color-coded monthly calendar view.
-    """
-    if disabled_days is None:
-        disabled_days = set()
-    if forced_days is None:
-        forced_days = set()
+    if disabled_days is None: disabled_days = set()
+    if forced_days is None: forced_days = set()
 
     holiday_set = get_japanese_holidays_in_range(start_year, start_month, end_year, end_month)
 
-    # Colors
-    COLOR_LIGHT_BLUISH_GREEN = "\033[38;5;86m"  # forced
-    COLOR_LIGHT_RED          = "\033[91m"       # weekend & holiday
-    COLOR_MAGENTA            = "\033[38;5;207m" # forbidden
-    COLOR_GREEN              = "\033[92m"       # working
-    COLOR_WHITE              = "\033[37m"       # free
+    COLOR_LIGHT_BLUISH_GREEN = "\033[38;5;86m"
+    COLOR_LIGHT_RED          = "\033[91m"
+    COLOR_MAGENTA            = "\033[38;5;207m"
+    COLOR_GREEN              = "\033[92m"
+    COLOR_WHITE              = "\033[37m"
     COLOR_RESET              = "\033[0m"
 
     def get_day_type(d, hrs):
-        wday = d.weekday()
-        if d in forced_days:
-            return "forced"
-        if wday >= 5:
-            return "weekend"
-        if d in holiday_set:
-            return "holiday"
-        if d in disabled_days:
-            return "forbidden"
-        if hrs > 0:
-            return "working"
+        if d in forced_days: return "forced"
+        if d.weekday() >= 5: return "weekend"
+        if d in holiday_set: return "holiday"
+        if d in disabled_days: return "forbidden"
+        if hrs > 0: return "working"
         return "free"
 
     def get_color(day_type):
-        if day_type == "forced":
-            return COLOR_LIGHT_BLUISH_GREEN
-        if day_type == "working":
-            return COLOR_GREEN
-        if day_type in ("weekend", "holiday"):
-            return COLOR_LIGHT_RED
-        if day_type == "forbidden":
-            return COLOR_MAGENTA
-        return COLOR_WHITE
+        colors = {
+            "forced": COLOR_LIGHT_BLUISH_GREEN,
+            "working": COLOR_GREEN,
+            "weekend": COLOR_LIGHT_RED,
+            "holiday": COLOR_LIGHT_RED,
+            "forbidden": COLOR_MAGENTA
+        }
+        return colors.get(day_type, COLOR_WHITE)
 
-    # Table
     date_list = generate_date_list(start_year, start_month, end_year, end_month)
     date_list_sorted = sorted(date_list)
     weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -352,16 +291,8 @@ def display_schedule(
         hrs = schedule.get(d, 0.0)
         dt = get_day_type(d, hrs)
         clr = get_color(dt)
+        print(f"{d}  {weekdays[d.weekday()]:>3}   {clr}{dt:<10}{COLOR_RESET} {hrs:5.2f}   {sum_7d:5.2f}")
 
-        row = (
-            f"{d}  {weekdays[d.weekday()]:>3}   "
-            f"{clr}{dt:<10}{COLOR_RESET} "
-            f"{hrs:5.2f}   "
-            f"{sum_7d:5.2f}"
-        )
-        print(row)
-
-    # Calendar
     print("\n========== Calendar View (Color-Coded) ==========")
 
     def month_range(y1,m1,y2,m2):
@@ -369,66 +300,49 @@ def display_schedule(
         while (y<y2) or (y==y2 and m<=m2):
             yield y,m
             m+=1
-            if m>12:
-                m=1
-                y+=1
+            if m>12: m, y = 1, y+1
 
     for (yr, mo) in month_range(start_year, start_month, end_year, end_month):
         title = f"{calendar.month_name[mo]} {yr}"
         print("\n"+title.center(29," "))
         print(" Su Mo Tu We Th Fr Sa")
         cal = calendar.Calendar(firstweekday=6)
-        weeks = []
-        cur = []
+        weeks, cur = [], []
         for day in cal.itermonthdates(yr, mo):
-            if day.month!=mo:
+            if day.month != mo:
                 cur.append("  ")
             else:
                 day_hrs = schedule.get(day,0.0)
                 dt = get_day_type(day, day_hrs)
                 c = get_color(dt)
-                ds = f"{day.day:2d}"
-                ds_col = f"{c}{ds}{COLOR_RESET}"
-                cur.append(ds_col)
-            if len(cur)==7:
+                cur.append(f"{c}{day.day:2d}{COLOR_RESET}")
+            if len(cur) == 7:
                 weeks.append(cur)
-                cur=[]
-        if cur:
-            weeks.append(cur)
-        for w in weeks:
-            print(" ".join(w))
+                cur = []
+        if cur: weeks.append(cur)
+        for w in weeks: print(" ".join(w))
      
     legend = {
-        "working": ( get_color("working"), "Working (Scheduled normal workdays)"),
-        "weekend": ( get_color("weekend"), "Weekend (Saturdays and Sundays)"),
-        "holiday": (get_color( "holiday"), "Holiday (National holidays)"),
-        "forbidden": ( get_color("forbidden"), "Forbidden (User-disabled days)"),
-        "forced": (get_color("forced"), "Forced (User-mandated workdays)"),
-        "free": ( get_color("free"), "Free (Non-working days)"),
+        "working": (COLOR_GREEN, "Working (Scheduled normal workdays)"),
+        "weekend": (COLOR_LIGHT_RED, "Weekend (Saturdays and Sundays)"),
+        "holiday": (COLOR_LIGHT_RED, "Holiday (National holidays)"),
+        "forbidden": (COLOR_MAGENTA, "Forbidden (User-disabled days)"),
+        "forced": (COLOR_LIGHT_BLUISH_GREEN, "Forced (User-mandated workdays)"),
+        "free": (COLOR_WHITE, "Free (Non-working days)"),
     }
 
     print("\nColor Legend:")
-    for key, (color, description) in legend.items():
-        print(f"{color}■\033[0m {description}")
-
+    for c, desc in legend.values():
+        print(f"{c}■\033[0m {desc}")
     print("\n=========================================\n")
 
 
 def main():
-    """
-    1) Prompt for start date & duration
-    2) Solve w/ no forced/disabled -> show initial display
-    3) Repeatedly let user modify forced/disabled via short input
-    4) Re-solve & display.
-    """
     print("====== Multi-Month Workday Planner ======")
-
     today = datetime.date.today()
     next_month = today.replace(day=1) + datetime.timedelta(days=32)
-    default_start_year = next_month.year
-    default_start_month = next_month.month
+    default_start_year, default_start_month = next_month.year, next_month.month
 
-    # Prompt start
     sy_str = input(f"Enter start year (e.g., {default_start_year}) [default: {default_start_year}]: ")
     sm_str = input(f"Enter start month (1-12) [default: {default_start_month}]: ")
 
@@ -439,42 +353,33 @@ def main():
         print("Invalid input. Using default start date.")
         sy, sm = default_start_year, default_start_month
 
-    # duration
     duration_str = input("Enter duration in months (e.g., 2) [default: 2]: ")
     try:
         duration = int(duration_str) if duration_str.strip() else 2
-        if duration<1:
-            raise ValueError
+        if duration < 1: raise ValueError
     except ValueError:
-        duration=2
+        duration = 2
         print("Invalid. Using default: 2 months.")
 
-    # compute end
     start_date = datetime.date(sy, sm, 1)
     end_date = start_date + datetime.timedelta(days=31*(duration-1))
     ey, em = end_date.year, end_date.month
 
     print(f"Planning schedule from {sy}-{sm:02d} to {ey}-{em:02d} ({duration} months).")
 
-    # Overtime?
     ot_pref = input("Maximize overtime? (y/n) [n]: ")
-    want_overtime = (ot_pref.lower()=="y")
+    want_overtime = (ot_pref.lower() == "y")
     
-    # Number of workdays
     wd_pref = input("Number of workdays per month (Master's: 10, PhD: 12) [default: 10]: ")
     try:
         workdays = int(wd_pref) if wd_pref.strip() else 10
-        if workdays == 10:
-            print("10 workdays selected (Master's student).")
-        elif workdays == 12:
-            print("12 workdays selected (PhD student).")
-        else:
-            print(f"{workdays} workdays selected (neither Master's nor PhD default).")
+        if workdays == 10: print("10 workdays selected (Master's student).")
+        elif workdays == 12: print("12 workdays selected (PhD student).")
+        else: print(f"{workdays} workdays selected (neither Master's nor PhD default).")
     except ValueError:
         workdays = 10
         print("Invalid input. Using default: 10 workdays (Master's student).")
 
-    # 1) Solve w/ no forced or disabled => initial
     schedule_init = plan_workdays_multiple_months(
         sy, sm, ey, em,
         disabled_days=set(),
@@ -486,32 +391,18 @@ def main():
         print("No valid schedule found even with no forced/disabled.")
     else:
         print("\n=== Initial schedule (no forced/disabled) ===")
-        display_schedule(schedule_init, sy, sm, ey, em,
-                        disabled_days=set(), forced_days=set())
+        display_schedule(schedule_init, sy, sm, ey, em)
 
     ans = input("Do you want to add forced or disabled working day constraints (y/n) [n]: ").strip()
     if ans.lower() != "y":
        print("Done. Exiting.")
        exit(0)
-    # loop editing constraints
+       
     while True:
         print("\nAdd/modify constraints (forced or disabled days).")
-        # parse short input for disabled
-        new_disabled = safe_parse_short_date_input("Enter disabled days (eg '2025-2-1,2,5,3-25'):\n> ")
-
-        disabled_days = set()
-        forced_days = set()
-        # we add them
-        for nd in new_disabled:
-            disabled_days.add(nd)
-
-        # parse short input for forced
-        new_forced = safe_parse_short_date_input("Enter forced days (eg '2025-3-1,2,4-25,2025-5-2'):\n> ")
-
-        for nf in new_forced:
-            forced_days.add(nf)
+        disabled_days = safe_parse_short_date_input("Enter disabled days (eg '2025-2-1,2,5,3-25'):\n> ")
+        forced_days = safe_parse_short_date_input("Enter forced days (eg '2025-3-1,2,4-25,2025-5-2'):\n> ")
         
-        # re-solve
         schedule = plan_workdays_multiple_months(
             sy, sm, ey, em,
             disabled_days=disabled_days,
@@ -533,5 +424,3 @@ def main():
 
 if __name__=="__main__":
     main()
-
-
