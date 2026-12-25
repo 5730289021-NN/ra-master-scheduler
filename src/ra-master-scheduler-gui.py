@@ -47,6 +47,7 @@ MAX_MONTHS = 24
 SIDEBAR = 312
 PAD = 20
 CELL_H = 40
+NOTE_H = 18
 DONE = pygame.event.custom_type()  # sent by the planning thread when it finishes
 CHOSEN = pygame.event.custom_type()  # sent when a file dialog closes
 FONTS = ["segoeui", "arial", "liberationsans", "dejavusans"]
@@ -63,18 +64,21 @@ WHITE = (255, 255, 255)
 RED = (180, 40, 40)
 LINK = (26, 95, 180)
 
-# (fill, border, text) of a day
+DARK = (16, 24, 32)
+
+# (fill, border, text) of a day. The fills are those of the Color Legend in
+# documentation.svg, so change them there too.
 DAY_COLORS = {
-    "working": ((35, 128, 74), (35, 128, 74), WHITE),
-    "outdated": ((219, 237, 226), (176, 212, 189), (52, 98, 70)),
-    "forced": ((79, 70, 200), (79, 70, 200), WHITE),
-    "disabled": ((255, 238, 205), (224, 170, 80), (125, 78, 0)),
-    "weekend": ((250, 243, 243), (250, 243, 243), (178, 88, 88)),
-    "holiday": ((250, 226, 224), (250, 226, 224), (170, 50, 45)),
+    "forced": ((0, 150, 136), (0, 150, 136), DARK),
+    "working": ((76, 175, 80), (76, 175, 80), DARK),
+    "outdated": ((214, 236, 215), (165, 213, 167), (38, 84, 41)),  # a lighter "working"
+    "weekend": ((255, 205, 210), (255, 205, 210), (110, 20, 20)),
+    "holiday": ((239, 154, 154), (239, 154, 154), (110, 20, 20)),
+    "disabled": ((233, 30, 99), (233, 30, 99), WHITE),
     "free": (WHITE, LINE, TEXT),
 }
-LEGEND = [("working", "Workday"), ("forced", "Forced"), ("disabled", "Disabled"),
-          ("holiday", "Holiday"), ("weekend", "Weekend"), ("free", "Free")]
+LEGEND = [("forced", "Forced"), ("working", "Workday"), ("weekend", "Weekend"),
+          ("holiday", "Holiday"), ("disabled", "Disabled"), ("free", "Free")]
 
 # (fill, text) of the message bar
 BANNER_COLORS = {
@@ -326,8 +330,7 @@ class App:
         self.notes = []         # (rect, lines to show while the mouse is there)
         self.view = pygame.Rect(0, 0, 0, 0)
         self.content_height = 0
-        self.columns = 1
-        self.card_h = 0         # height of a month
+        self.showing = None     # date to scroll to in the next draw
         self.running = True
         self.unsaved = False
         self.load()
@@ -510,15 +513,18 @@ class App:
                 setattr(self, name, value)
             self.changed()
 
-    def is_off(self, day):
-        return day.weekday() >= 5 or day in self.holiday_names(day.year)
+    def off_kind(self, day):
+        """Return "weekend" or "holiday" if a day is off unless it is forced, otherwise None."""
+        if day.weekday() >= 5:
+            return "weekend"
+        return "holiday" if day in self.holiday_names(day.year) else None
 
     def mark(self, day, tool, add):
         """Mark a day with the tool, or remove that mark. A day has one mark at most."""
         chosen, other = (self.disabled, self.forced) if tool == "disabled" else (self.forced, self.disabled)
         if add:
             other.discard(day)
-            if tool == "disabled" and self.is_off(day):
+            if tool == "disabled" and self.off_kind(day):
                 return  # already off
             chosen.add(day)
         else:
@@ -526,7 +532,7 @@ class App:
 
     def press_day(self, day):
         marked = self.disabled if self.tool == "disabled" else self.forced
-        if self.tool == "disabled" and self.is_off(day) and day not in marked | self.forced:
+        if self.tool == "disabled" and self.off_kind(day) and day not in marked | self.forced:
             self.flash = ("info", "Weekends and holidays are already off. Choose Forced to work on one.")
             return
         self.remember()
@@ -754,8 +760,7 @@ class App:
 
     def show_day(self, day):
         """Scroll to the month of a day."""
-        index = (day.year - self.start[0]) * 12 + day.month - self.start[1]
-        self.scroll = (index // self.columns) * (self.card_h + 16)
+        self.showing = day
 
     # ---- What to show ----
 
@@ -790,16 +795,22 @@ class App:
         counts = [plural(sum(1 for d in worked if d.weekday() == i), calendar.day_name[i]) for i in self.favored]
         if counts:
             text += ", with " + (", ".join(counts[:-1]) + " and " if counts[1:] else "") + counts[-1]
-        on_holidays = [d for d in worked if d in self.holiday_names(d.year)]
-        if on_holidays:
-            text += f". Includes work on {plural(len(on_holidays), 'holiday')}: {planner._short_dates(on_holidays)}"
+        off = [d for d in worked if self.off_kind(d)]
+        if off:
+            kinds = "weekend day or holiday" if len(off) == 1 else "weekend days or holidays"
+            text += f". Includes work on {len(off)} {kinds}: {planner._short_dates(off)}"
         return text
 
-    def remarks(self, first, last):
-        """Return [(date, holiday name)] of the workdays and forced days on holidays."""
+    def remarks(self, year, month):
+        """Return a note for every workday and forced day of a month on a weekend or holiday."""
         days = {d for d, hours in self.plan().items() if hours > 0} | self.forced
-        return [(d, self.holiday_names(d.year)[d]) for d in sorted(days)
-                if first <= d <= last and d in self.holiday_names(d.year)]
+        notes = []
+        for d in sorted(d for d in days if (d.year, d.month) == (year, month) and self.off_kind(d)):
+            names = [calendar.day_name[d.weekday()]] if d.weekday() >= 5 else []
+            if d in self.holiday_names(d.year):
+                names.append(self.holiday_names(d.year)[d])
+            notes.append(f"{calendar.month_abbr[month]} {d.day}: {', '.join(names)}")
+        return notes
 
     def clashes(self, day):
         """Return whether a mark is one of those that make the plan impossible."""
@@ -809,10 +820,8 @@ class App:
     def day_kind(self, day):
         if day in self.forced:
             return "forced"
-        if day in self.holiday_names(day.year):
-            return "holiday"
-        if day.weekday() >= 5:
-            return "weekend"
+        if self.off_kind(day):
+            return self.off_kind(day)
         if day in self.disabled:
             return "disabled"
         if self.plan().get(day, 0) > 0:
@@ -1055,19 +1064,25 @@ class App:
 
         columns = min(max(1, int((area + 16) // (310 + 16))), max(self.months, 2))
         card_w = min((area - 16 * (columns - 1)) / columns, 460)
-        # Remarks about holidays get a line under each month
-        card_h = self.card_h = 70 + 6 * CELL_H + (20 if self.remarks(*self.period()) else 0)
-        self.columns = columns
-        rows = -(-self.months // columns)
-        self.content_height = rows * (card_h + 16) - 16
+        months = [planner._add_months(*self.start, i) for i in range(self.months)]
+        # A month is as high as six weeks, or more if its notes need it
+        heights = [70 + max(6 * CELL_H, self.weeks(*month) * CELL_H + 6 + NOTE_H * len(self.remarks(*month)))
+                   for month in months]
+        rows = [max(heights[i:i + columns]) for i in range(0, len(months), columns)]
+        tops = [sum(rows[:i]) + 16 * i for i in range(len(rows))]
+        self.content_height = tops[-1] + rows[-1]
+        if self.showing:
+            index = (self.showing.year - self.start[0]) * 12 + self.showing.month - self.start[1]
+            self.scroll = tops[min(max(index, 0) // columns, len(tops) - 1)]
+            self.showing = None
         self.scroll = min(max(self.scroll, 0), max(0, self.content_height - self.view.height))
 
         self.surface.set_clip([self.px(v) for v in self.view])
-        for i in range(self.months):
+        for i, month in enumerate(months):
             x = SIDEBAR + PAD + (i % columns) * (card_w + 16)
-            y = top + (i // columns) * (card_h + 16) - self.scroll
-            if y < self.view.bottom and y + card_h > self.view.top:
-                self.draw_month(*planner._add_months(*self.start, i), x, y, card_w, card_h)
+            y = top + tops[i // columns] - self.scroll
+            if y < self.view.bottom and y + rows[i // columns] > self.view.top:
+                self.draw_month(*month, x, y, card_w, rows[i // columns])
         self.surface.set_clip(None)
 
         if self.content_height > self.view.height:
@@ -1079,6 +1094,11 @@ class App:
         length = max(40, self.view.height * self.view.height / self.content_height)
         position = self.scroll / (self.content_height - self.view.height)
         return pygame.Rect(self.view.right - 12, self.view.top + position * (self.view.height - length), 8, length)
+
+    @staticmethod
+    def weeks(year, month):
+        """Return how many rows of days a month has."""
+        return len(calendar.Calendar(firstweekday=6).monthdayscalendar(year, month))
 
     def draw_month(self, year, month, x, y, w, h):
         conflict = self.result and self.result.get("conflict")
@@ -1093,12 +1113,9 @@ class App:
         if worked:
             self.text(f"{plural(len(worked), 'day')}, {sum(worked):g} h", x + w - 14, y + 22, 12,
                       color=MUTED, anchor="midright")
-        remarks = self.remarks(datetime.date(year, month, 1), planner._last_day_of_month(year, month))
-        if remarks:
-            text = ", ".join(f"{calendar.month_abbr[month]} {d.day}: {name}" for d, name in remarks)
-            while self.text_width(text, 12) > w - 28:
-                text = text.removesuffix("...")[:-1].rstrip(" ,") + "..."
-            self.text(text, x + 14, y + h - 15, 12, color=DAY_COLORS["holiday"][2])
+        for i, note in enumerate(self.remarks(year, month)):
+            self.text(note, x + 14, y + 74 + self.weeks(year, month) * CELL_H + NOTE_H * i, 12,
+                      color=DAY_COLORS["holiday"][2])
         cell = (w - 20) / 7
         for i, name in enumerate(("Su", "Mo", "Tu", "We", "Th", "Fr", "Sa")):
             self.text(name, x + 10 + cell * (i + 0.5), y + 48, 11, color=MUTED, anchor="center")
@@ -1120,14 +1137,16 @@ class App:
             border = NAVY
         self.box(*rect, fill, border, 5)
         if self.clashes(day):
-            self.box(*rect, RED, radius=5)
-            self.box(*rect.inflate(-5, -5), fill, radius=3)
+            self.box(*rect, DARK, radius=5)
+            self.box(*rect.inflate(-5, -5), WHITE, radius=3)
+            self.box(*rect.inflate(-8, -8), fill, radius=2)
         note = {"disabled": "off", "forced": "must"}.get(kind, "")
         if hours > 0 and kind != "disabled" and not (outdated and kind == "forced"):
             note = f"{hours:g}"
         self.text(str(day.day), rect.centerx, rect.centery - (7 if note else 0), 13, True, color, "center")
-        if day in self.holiday_names(day.year) and kind != "holiday":  # working on a holiday
-            self.box(rect.right - 13, rect.top + 4, 9, 9, DAY_COLORS["holiday"][0], RED, 5)
+        off = self.off_kind(day)
+        if off and kind != off:  # forced on a weekend or holiday
+            self.box(rect.right - 13, rect.top + 4, 9, 9, DAY_COLORS[off][0], RED, 5)
         if note:
             self.text(note, rect.centerx, rect.centery + 9, 11, False, color, "center")
 
@@ -1164,8 +1183,10 @@ class App:
             return
         plan = self.plan()
         lines = [f"{calendar.day_name[day.weekday()]}, {calendar.month_name[day.month]} {day.day}"]
+        working = day in self.forced or plan.get(day, 0) > 0
+        if working and day.weekday() >= 5:
+            lines.append("Work on a weekend")
         if day in self.holiday_names(day.year):
-            working = day in self.forced or plan.get(day, 0) > 0
             lines.append(("Work on a holiday: " if working else "") + self.holiday_names(day.year)[day])
         if day in self.forced or day in self.disabled:
             lines.append("Forced: must work" if day in self.forced else "Disabled: can't work")
