@@ -1,6 +1,7 @@
 import calendar
 import datetime
 import sys
+import time
 
 # Handle holidays package
 try:
@@ -22,6 +23,7 @@ MIN_DAILY_HOURS = 7.75
 MAX_DAILY_HOURS = 14
 MAX_WEEKLY_HOURS = 28  # in any rolling 7-day window
 SOLVE_SECONDS = 30     # time limit for each of the two solver steps
+DEFAULT_FAVORED_DAYS = (0,)  # Monday
 
 # Years for which the 'holidays' package knows the Japanese holidays
 MIN_YEAR = 1949
@@ -83,7 +85,7 @@ def _only_planned_days(label, days, start, end):
 def plan_workdays_multiple_months(
     start_year, start_month, end_year, end_month,
     disabled_days=None, forced_days=None, want_overtime=False, workdays=10,
-    prior_hours=None
+    prior_hours=None, favored_days=DEFAULT_FAVORED_DAYS
 ):
     """
     Solves the scheduling problem across multiple consecutive months:
@@ -92,11 +94,12 @@ def plan_workdays_multiple_months(
     - A 'workday' has between 7.75 and 14 hours.
     - No more than 28 hours in any rolling 7-day window (across month boundaries).
     - If want_overtime=True, maximize total hours; otherwise, minimize.
-      Among equally good plans, prefer Mondays, then Fridays.
     - 'forced_days': set of specific dates that MUST be workdays, even on a
       weekend or holiday. A day cannot be both forced and disabled.
     - 'prior_hours': {date: hours} already worked in the 6 days before the first
       month, so the 28-hour limit also holds across the start of the plan.
+    - 'favored_days': weekdays (Monday=0) to pick as often as possible, most
+      wanted first. They only decide between plans with the same total hours.
     - Forced/disabled days outside the planned months are ignored with a warning.
 
     Returns a dict {date: assigned_hours, ...} for each date in the range,
@@ -193,13 +196,11 @@ def plan_workdays_multiple_months(
         )
 
     total_hours = pulp.lpSum([hours[d] for d in date_list])
-    mondays = pulp.lpSum([yes_no[d] for d in date_list if d.weekday() == 0])
-    fridays = pulp.lpSum([yes_no[d] for d in date_list if d.weekday() == 4])
 
-    def solve(objective, warm_start=False):
+    def solve(objective, seconds=SOLVE_SECONDS, warm_start=False):
         """Return ({date: hours} or None if no plan was found, whether it is proven best)."""
         prob.setObjective(objective)
-        prob.solve(pulp.PULP_CBC_CMD(msg=0, timeLimit=SOLVE_SECONDS, warmStart=warm_start))
+        prob.solve(pulp.PULP_CBC_CMD(msg=0, timeLimit=seconds, warmStart=warm_start))
         if prob.sol_status not in (pulp.LpSolutionOptimal, pulp.LpSolutionIntegerFeasible):
             return None, False
         found = {d: round(pulp.value(hours[d]) or 0.0, 2) for d in date_list}
@@ -217,23 +218,32 @@ def plan_workdays_multiple_months(
             print("[!] No plan found within the time limit. Try fewer months.")
         return {}
 
-    # Step 2: keep that total, and pick as many Mondays, then Fridays, as possible
+    # Step 2: keep that total, and pick as many favored days as possible.
+    # Each favored day is settled before the next, less wanted one.
     total = sum(schedule.values())
-    preference = len(date_list) * mondays + fridays
     if want_overtime:
         prob += (total_hours >= total - 0.001, "KeepTotalHours")
-        preferred, best_days = solve(preference, warm_start=True)
     else:
         prob += (total_hours <= total + 0.001, "KeepTotalHours")
-        preferred, best_days = solve(-preference, warm_start=True)
-    if preferred is not None:
-        schedule = preferred
+
+    best_days = True
+    deadline = time.monotonic() + SOLVE_SECONDS
+    for i, weekday in enumerate(favored_days):
+        day_count = pulp.lpSum([yes_no[d] for d in date_list if d.weekday() == weekday])
+        # Share the remaining time between the favored days still to do
+        seconds = max(1, int((deadline - time.monotonic()) / (len(favored_days) - i)))
+        preferred, proven = solve(day_count if want_overtime else -day_count, seconds, warm_start=True)
+        if preferred is not None:
+            schedule = preferred
+        best_days = best_days and proven
+        picked = sum(1 for d in date_list if d.weekday() == weekday and schedule[d] > 0)
+        prob += (day_count >= picked, f"KeepFavored_{weekday}")
 
     if not best_hours:
         print("[!] Time limit reached: this plan follows all rules, but a few more hours may be possible.")
     elif not best_days:
         print("[!] Time limit reached: the total hours are the best possible, "
-              "but more Mondays/Fridays may be possible.")
+              "but more of your favored days may be possible.")
 
     return schedule
 
@@ -386,6 +396,40 @@ def prompt_prior_hours(start: datetime.date) -> dict:
             return parse_prior_hours(line, start)
         except ValueError as e:
             print(f"Error parsing '{line}': {e}")
+
+def parse_favored_days(line: str) -> list:
+    """
+    Parse weekdays like 'Mon,Fri' (most wanted first) into weekday numbers (Monday=0).
+    'none' means no preference. Raises ValueError if a token is not Monday to Friday.
+    """
+    if line.strip().lower() == "none":
+        return []
+    names = [calendar.day_name[i].lower() for i in range(5)]
+    result = []
+    for tok in line.replace(",", " ").split():
+        matches = [i for i, name in enumerate(names) if len(tok) >= 3 and name.startswith(tok.lower())]
+        if not matches:
+            raise ValueError(f"'{tok}' is not a weekday (use Mon, Tue, Wed, Thu or Fri)")
+        if matches[0] not in result:
+            result.append(matches[0])
+    return result
+
+def prompt_favored_days() -> list:
+    """Prompt until the user gives valid weekdays to favor, or presses Enter for the default."""
+    default = ",".join(calendar.day_abbr[i] for i in DEFAULT_FAVORED_DAYS)
+    while True:
+        line = input("Weekdays to favor, most wanted first "
+                     f"(eg 'Tue,Thu', or 'none') [default: {default}]: ").strip()
+        try:
+            favored_days = parse_favored_days(line) if line else list(DEFAULT_FAVORED_DAYS)
+        except ValueError as e:
+            print(f"Error parsing '{line}': {e}")
+            continue
+        if favored_days:
+            print("Favoring " + ", then ".join(calendar.day_name[i] for i in favored_days) + ".")
+        else:
+            print("No weekday is favored.")
+        return favored_days
 
 # The combined display function:
 
@@ -585,6 +629,8 @@ def main():
         workdays = 10
         print("Invalid input. Using default: 10 workdays (Master's student).")
 
+    favored_days = prompt_favored_days()
+
     # Hours worked just before the plan count towards its first 7-day windows
     prior_hours = prompt_prior_hours(start_date)
 
@@ -595,7 +641,8 @@ def main():
         forced_days=set(),
         want_overtime=want_overtime,
         workdays=workdays,
-        prior_hours=prior_hours
+        prior_hours=prior_hours,
+        favored_days=favored_days
     )
     if not schedule_init:
         print("No valid schedule found even with no forced/disabled.")
@@ -630,7 +677,8 @@ def main():
             forced_days=forced_days,
             want_overtime=want_overtime,
             workdays=workdays,
-            prior_hours=prior_hours
+            prior_hours=prior_hours,
+            favored_days=favored_days
         )
         if not schedule:
             print("No valid schedule with these constraints.")

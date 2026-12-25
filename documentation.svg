@@ -120,6 +120,7 @@
                 <li><strong>Duration in months:</strong> You can schedule for 1 or more months.</li>
                 <li><strong>Overtime preference:</strong> Choose whether to maximize total hours (<code>y</code>) or not (<code>n</code>).</li>
                 <li><strong>Workdays per month:</strong> 10 for Master's students (default) or 12 for PhD students.</li>
+                <li><strong>Weekdays to favor:</strong> The weekdays you would rather work, most wanted first, like <code>Tue,Thu</code>. The default is <code>Mon</code>, and <code>none</code> means no preference. They only decide between plans with the same total hours, so they never reduce overtime.</li>
                 <li><strong>Hours already worked:</strong> Hours worked in the 6 days before the first month, like <code>30=7.75,31=7.75</code>. They count towards the 28-hour limit at the start of the plan.</li>
             </ul>
         </li>
@@ -150,6 +151,8 @@
         Maximize overtime? (y/n) [n]: n<br />
         Number of workdays per month (Master's: 10, PhD: 12) [default: 10]:<br />
         10 workdays selected (Master's student).<br />
+        Weekdays to favor, most wanted first (eg 'Tue,Thu', or 'none') [default: Mon]:<br />
+        Favoring Monday.<br />
         Hours already worked from 2025-01-26 to 2025-01-31 (eg '30=7.75,31=7.75') [default: none]:<br />
     </div>
 
