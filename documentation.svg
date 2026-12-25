@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg"
-     width="900" height="4150"
-     viewBox="0 0 900 4150">
+     width="900" height="4400"
+     viewBox="0 0 900 4400">
   <rect width="100%" height="100%" fill="black" />
   <!-- Adjust width, height, and viewBox as needed -->
-  <foreignObject x="25" y="25" width="850" height="4100">
+  <foreignObject x="25" y="25" width="850" height="4350">
     <!-- Use the XHTML namespace for embedded HTML -->
     <html xmlns="http://www.w3.org/1999/xhtml" lang="en">
      <head>
@@ -119,11 +119,13 @@
                 <li><strong>Start year and month:</strong> If left blank, defaults to the next calendar month.</li>
                 <li><strong>Duration in months:</strong> You can schedule for 1 or more months.</li>
                 <li><strong>Overtime preference:</strong> Choose whether to maximize total hours (<code>y</code>) or not (<code>n</code>).</li>
+                <li><strong>Workdays per month:</strong> 10 for Master's students (default) or 12 for PhD students.</li>
+                <li><strong>Hours already worked:</strong> Hours worked in the 6 days before the first month, like <code>30=7.75,31=7.75</code>. They count towards the 28-hour limit at the start of the plan.</li>
             </ul>
         </li>
         <li><b>Review the initial schedule:</b> By default, it excludes weekends and holidays, assigning the minimal required hours (e.g., 7.75 per day) up to any weekly limits.</li>
-        <li><b>Modify constraints:</b> You can disable (forbid) dates or force certain dates to be worked, using a compact date input like <code>2025-2-1,2,5</code> or <code>3-25</code>.</li>
-        <li><b>Re-solve and review:</b> The planner recalculates the schedule with the updated constraints. You can repeat this process until you’re satisfied.</li>
+        <li><b>Modify constraints:</b> You can disable (forbid) dates or force certain dates to be worked, using a compact date input like <code>2025-2-1,2,5</code> or <code>3-25</code>. A date without a year gets the year that puts it in the planned months. Dates outside the planned months are ignored with a warning.</li>
+        <li><b>Re-solve and review:</b> The planner recalculates the schedule with the updated constraints. You can repeat this process until you’re satisfied. Dates from earlier rounds are kept; type <code>clear</code> to empty a list.</li>
     </ol>
 
     <h2>Color Legend</h2>
@@ -146,6 +148,9 @@
         Enter duration in months (e.g., 2) [default: 2]: 2<br />
         Planning schedule from 2025-02 to 2025-03 (2 months).<br />
         Maximize overtime? (y/n) [n]: n<br />
+        Number of workdays per month (Master's: 10, PhD: 12) [default: 10]:<br />
+        10 workdays selected (Master's student).<br />
+        Hours already worked from 2025-01-26 to 2025-01-31 (eg '30=7.75,31=7.75') [default: none]:<br />
     </div>
 
     <h3>Schedule Table</h3>
@@ -467,7 +472,7 @@
     <h2>Common Errors</h2>
     <ul>
         <li><b>Invalid Input:</b> If you enter a malformed date (like <code>2025-13-40</code>), the program will detect the error and prompt you to re-enter.</li>
-        <li><b>Conflicting Constraints:</b> If you force a weekend or holiday, it overrides its default type, potentially reducing available constraints for other days.</li>
+        <li><b>Conflicting Constraints:</b> If you force a weekend or holiday, it overrides its default type, potentially reducing available constraints for other days. A day cannot be both forced and disabled.</li>
     </ul>
 
     <h2>Advanced Features</h2>
@@ -475,7 +480,7 @@
       <strong>Custom holiday definitions:</strong> By integrating the <code>holidays</code> library, you can adjust or
       extend national holidays to suit local rules or add personal events. 
       <br /><br />
-      <strong>Maximizing Overtime:</strong> This typically leads to more intense schedules while still respecting the weekly cap.
+      <strong>Maximizing Overtime:</strong> This typically leads to more intense schedules (up to 14 hours in a day) while still respecting the weekly cap. Long plans can take up to a minute to solve.
       <br /><br />
       <strong>Multiple Months Scheduling:</strong> The planner seamlessly handles multi-month windows, ensuring a smooth carry-over of hour constraints from one month to the next.
     </p>
