@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg"
-     width="900" height="4400"
-     viewBox="0 0 900 4400">
+     width="900" height="5300"
+     viewBox="0 0 900 5300">
   <rect width="100%" height="100%" fill="black" />
   <!-- Adjust width, height, and viewBox as needed -->
-  <foreignObject x="25" y="25" width="850" height="4350">
+  <foreignObject x="25" y="25" width="850" height="5250">
     <!-- Use the XHTML namespace for embedded HTML -->
     <html xmlns="http://www.w3.org/1999/xhtml" lang="en">
      <head>
@@ -103,7 +103,7 @@
         across multiple months. It enforces several constraints, such as:
         <ul>
             <li><strong>Limited weekly hours:</strong> No more than <code>28 hours</code> in any rolling <code>7-day</code> window.</li>
-            <li><strong>Holidays &amp; weekends:</strong> Automatically excludes recognized holidays and weekends, unless forced.</li>
+            <li><strong>Holidays &amp; weekends:</strong> Automatically excludes weekends and the AIST holidays, unless forced. These are the national holidays and December 29 to January 3, from Article 17 of the <a style="color: #90CAF9" href="https://www.aist.go.jp/Portals/0/resource_images/aist_j/outline/comp-legal/pdf/syugyo-k.pdf">AIST work rules for contract staff</a>. AIST can set other days off too. Enter those as disabled days.</li>
             <li><strong>Forced days:</strong> Some dates can be explicitly set as workdays.</li>
             <li><strong>Disabled days:</strong> Some dates can be explicitly disallowed for work.</li>
         </ul>
@@ -111,15 +111,30 @@
         and overarching scheduling rules. 
     </p>
 
-    <h2>Usage</h2>
+    <h2>Installation</h2>
+    <p>Install the required packages once: <code>pip install -r requirements.txt</code></p>
+
+    <h2>Usage: Window</h2>
+    <p>Run <code>python src/ra-master-scheduler-gui.py</code> to plan in a window instead of typing answers.</p>
     <ol>
-        <li><b>Start the program:</b> Run the Python script in your terminal or IDE.</li>
+        <li><b>Choose the settings on the left:</b> They are the same as in the terminal version described below. The hours already worked before the start are under <b>Advanced</b>.</li>
+        <li><b>AIST contract rule:</b> Under <b>Advanced</b>, <b>Include AIST contract rule</b> is ticked at first. Untick it to allow work from December 29 to January 3, except on New Year's Day. The terminal version always follows the rule. Click <b>original</b> to read the rule on AIST's website, or <b>summary</b> for a one-page PDF in English (<code>aist-contract-rule-summary.pdf</code>). Always check the website for the current rule.</li>
+        <li><b>Mark days:</b> Choose <b>Disabled</b> or <b>Forced</b>, then click a day in the calendar, or drag over several. Click a marked day again to remove the mark. <b>Paste list</b> marks the days of a copied list like <code>2025-2-1,2,5,3-25</code>. <b>Clear</b> removes the plan and keeps your marks. Without a plan, it removes all marks, also in months that are not shown. It asks first, and <b>Undo</b> brings everything back until you close the window.</li>
+        <li><b>Press Make plan:</b> The calendar shows the hours of each workday. Point at a day to see its holiday name and the hours in the 7 days from there. After a change, press Make plan again. If you force a day on a holiday, a red dot and a remark under the month show which holiday it is.</li>
+        <li><b>Copy plan:</b> This copies the workdays so you can paste them into a spreadsheet.</li>
+        <li><b>Save CSV and Load CSV:</b> The file holds the hours, type and holiday name of every day, and the settings. You can change it in a spreadsheet and load it again, or drop it on the window. A loaded plan that breaks a rule is shown with a warning.</li>
+    </ol>
+    <p>Your settings, marks and last plan are still there when you open the window again. In the calendar, workdays are green, forced days purple, disabled days amber, and weekends and holidays red.</p>
+
+    <h2>Usage: Terminal</h2>
+    <ol>
+        <li><b>Start the program:</b> Run <code>python src/ra-master-scheduler.py</code> in your terminal or IDE.</li>
         <li><b>Enter the scheduling parameters:</b>
             <ul>
                 <li><strong>Start year and month:</strong> If left blank, defaults to the next calendar month.</li>
                 <li><strong>Duration in months:</strong> You can schedule for 1 or more months.</li>
                 <li><strong>Overtime preference:</strong> Choose whether to maximize total hours (<code>y</code>) or not (<code>n</code>).</li>
-                <li><strong>Workdays per month:</strong> 10 for Master's students (default) or 12 for PhD students.</li>
+                <li><strong>Workdays per month:</strong> 10 for Master's students (default) or 12 for PhD students. Other numbers from 1 to 15 work too, but short months may not have room for more than 12.</li>
                 <li><strong>Weekdays to favor:</strong> The weekdays you would rather work, most wanted first, like <code>Tue,Thu</code>. The default is <code>Mon</code>, and <code>none</code> means no preference. They only decide between plans with the same total hours, so they never reduce overtime.</li>
                 <li><strong>Hours already worked:</strong> Hours worked in the 6 days before the first month, like <code>30=7.75,31=7.75</code>. They count towards the 28-hour limit at the start of the plan.</li>
             </ul>
@@ -130,12 +145,12 @@
     </ol>
 
     <h2>Color Legend</h2>
-    <p>The tool uses the following color codes in its output:</p>
+    <p>The terminal version uses the following color codes in its output:</p>
     <ul>
         <li><span class="color-box forced"></span> <b>Forced:</b> User-mandated workdays (overrides weekend/holiday).</li>
         <li><span class="color-box working"></span> <b>Working:</b> Scheduled normal workdays.</li>
         <li><span class="color-box weekend"></span> <b>Weekend:</b> Saturdays and Sundays (normally off unless forced).</li>
-        <li><span class="color-box holiday"></span> <b>Holiday:</b> Recognized holidays (normally off unless forced).</li>
+        <li><span class="color-box holiday"></span> <b>Holiday:</b> National holidays and the AIST New Year holidays (normally off unless forced).</li>
         <li><span class="color-box forbidden"></span> <b>Forbidden:</b> User-disabled days (cannot be worked).</li>
         <li><span class="color-box free"></span> <b>Free:</b> Non-working days (the planner chose not to schedule work).</li>
     </ul>
@@ -158,8 +173,8 @@
 
     <h3>Schedule Table</h3>
     <div class="output">
-        Date        WkDay    Type       Hours  Sum_of_next_7d<br />
-        -----------------------------------------------------<br />
+        Date        WkDay    Type       Hours  Sum_of_next_7d  Remark<br />
+        -------------------------------------------------------------<br />
         <span class="weekend">2025-02-01  Sat   weekend     0.00   23.25</span><br />
         <span class="weekend">2025-02-02  Sun   weekend     0.00   23.25</span><br />
         <span class="working">2025-02-03  Mon   working     7.75   23.25</span><br />
@@ -470,6 +485,18 @@
         </tbody>
       </table>
     </div>
+
+    <hr />
+    <h2>When No Plan Is Possible</h2>
+    <p>
+        The planner then finds the date that makes it impossible. It puts all rules in order of date and checks the first half. 
+        If a plan is possible with those, it checks the first 75%, otherwise the first 25%, and so on until one date is left. 
+        It then names the rules that clash there:
+    </p>
+    <div class="output">
+        [!] Possible up to 2027-01-14, impossible from 2027-01-15. These clash: forced 2027-1-12,13,14,15. Change at least one of them.<br />
+    </div>
+    <p>The window also outlines these days in red. If there is more than one clash, the next one is shown after you resolve the first.</p>
 
     <hr />
     <h2>Common Errors</h2>

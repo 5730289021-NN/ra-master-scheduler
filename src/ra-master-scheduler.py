@@ -1,5 +1,6 @@
 import calendar
 import datetime
+import functools
 import sys
 import time
 
@@ -22,6 +23,7 @@ except ImportError:
 MIN_DAILY_HOURS = 7.75
 MAX_DAILY_HOURS = 14
 MAX_WEEKLY_HOURS = 28  # in any rolling 7-day window
+MAX_WORKDAYS = 15      # most workdays that fit in any month within that limit
 SOLVE_SECONDS = 30     # time limit for each of the two solver steps
 DEFAULT_FAVORED_DAYS = (0,)  # Monday
 
@@ -35,24 +37,39 @@ def _last_day_of_month(year, month):
         return datetime.date(year, 12, 31)
     return datetime.date(year, month + 1, 1) - datetime.timedelta(days=1)
 
-def get_japanese_holidays_in_range(start_year, start_month, end_year, end_month):
-    """
-    Return a set of date objects for Japanese holidays within the specified month range.
-    """
-       
-    holiday_set = set()
-    for y in range(start_year, end_year + 1):
-        jp_holidays = holidays.Japan(years=[y])
-        for day in jp_holidays.keys():
-            if (datetime.date(start_year, start_month, 1) <= day <= _last_day_of_month(end_year, end_month)):
-                holiday_set.add(day)
-    return holiday_set
+# AIST work rules for contract staff (in Japanese). The holidays of Article 17 are on page 8.
+AIST_RULE_URL = (
+    "https://www.aist.go.jp/Portals/0/resource_images/aist_j/outline/comp-legal/pdf/syugyo-k.pdf#page=8"
+)
 
-def _last_day_of_month(year, month):
-    """Return a date object of the last day of the given year/month."""
-    if month == 12:
-        return datetime.date(year, 12, 31)
-    return datetime.date(year, month + 1, 1) - datetime.timedelta(days=1)
+@functools.lru_cache(maxsize=None)
+def get_holiday_names(year, aist_rule=True):
+    """
+    Return {date: name} of the AIST holidays in a year, apart from weekends.
+
+    These are the national holidays and December 29 to January 3, from Article 17
+    of the work rules for contract staff, which include research assistants (see
+    AIST_RULE_URL, as amended on September 29, 2026). It also allows other days set by the president. Those are not known here, so
+    they have to be entered as disabled days.
+
+    With aist_rule=False, only the national holidays are returned.
+    """
+    names = dict(holidays.Japan(years=[year], language="en_US").items())
+    if not aist_rule:
+        return names
+    for month, day in ((1, 1), (1, 2), (1, 3), (12, 29), (12, 30), (12, 31)):
+        d = datetime.date(year, month, day)
+        if d.weekday() < 5:
+            names.setdefault(d, "AIST New Year holiday")
+    return names
+
+def get_holidays_in_range(start_year, start_month, end_year, end_month, aist_rule=True):
+    """
+    Return the set of dates of get_holiday_names within the specified month range.
+    """
+    first = datetime.date(start_year, start_month, 1)
+    last = _last_day_of_month(end_year, end_month)
+    return {d for y in range(start_year, end_year + 1) for d in get_holiday_names(y, aist_rule) if first <= d <= last}
 
 def generate_date_list(start_year, start_month, end_year, end_month):
     """
@@ -74,23 +91,55 @@ def _add_months(year, month, count):
     index = year * 12 + (month - 1) + count
     return index // 12, index % 12 + 1
 
-def _only_planned_days(label, days, start, end):
+def _only_planned_days(label, days, start, end, notify=print):
     """Return the days within start..end, and warn about any others."""
     outside = sorted(d for d in days if not start <= d <= end)
     if outside:
-        print(f"[!] Ignoring {label} days outside the planned months: "
-              + ", ".join(str(d) for d in outside))
+        notify(f"[!] Ignoring {label} days outside the planned months: "
+               + ", ".join(str(d) for d in outside))
     return set(days) - set(outside)
+
+def _days_that_fit(days):
+    """
+    Return as many of the given days as can all be workdays without going over
+    28 hours in 7 days. Taking each day as early as possible fits the most.
+    """
+    max_days_per_window = int(MAX_WEEKLY_HOURS // MIN_DAILY_HOURS)
+    fitting = []
+    for d in sorted(days):
+        if len(fitting) < max_days_per_window or (d - fitting[-max_days_per_window]).days >= 7:
+            fitting.append(d)
+    return fitting
+
+def _find_problems(allowed_days, forced_days, workdays):
+    """
+    Return messages for rules that clearly cannot be met, before solving.
+    'allowed_days' is {(year, month): days that may be worked}.
+    """
+    problems = []
+    for (y, m), days in sorted(allowed_days.items()):
+        most = len(_days_that_fit(days))
+        forced = sum(1 for d in forced_days if (d.year, d.month) == (y, m))
+        if workdays > most:
+            problems.append(f"[!] {y}-{m:02d} has room for at most {most} workdays, not {workdays}.")
+        if forced > workdays:
+            problems.append(f"[!] {y}-{m:02d} has {forced} forced days, but only {workdays} workdays.")
+    crowded = sorted(set(forced_days) - set(_days_that_fit(forced_days)))
+    if crowded:
+        problems.append(f"[!] Too many forced days in the 7 days up to {crowded[0]}: "
+                        f"at most {int(MAX_WEEKLY_HOURS // MIN_DAILY_HOURS)} fit in {MAX_WEEKLY_HOURS} hours.")
+    return problems
 
 def plan_workdays_multiple_months(
     start_year, start_month, end_year, end_month,
     disabled_days=None, forced_days=None, want_overtime=False, workdays=10,
-    prior_hours=None, favored_days=DEFAULT_FAVORED_DAYS
+    prior_hours=None, favored_days=DEFAULT_FAVORED_DAYS, notify=print, aist_rule=True
 ):
     """
     Solves the scheduling problem across multiple consecutive months:
 
-    - Exactly 10 workdays (for Master's student) and 12 workdays (for PhD student) per calendar month (in each month from start to end).
+    - Exactly `workdays` workdays per calendar month, in each month from start to
+      end (10 for Master's students, 12 for PhD students).
     - A 'workday' has between 7.75 and 14 hours.
     - No more than 28 hours in any rolling 7-day window (across month boundaries).
     - If want_overtime=True, maximize total hours; otherwise, minimize.
@@ -101,6 +150,8 @@ def plan_workdays_multiple_months(
     - 'favored_days': weekdays (Monday=0) to pick as often as possible, most
       wanted first. They only decide between plans with the same total hours.
     - Forced/disabled days outside the planned months are ignored with a warning.
+    - 'notify' is called with each message for the user.
+    - 'aist_rule': whether December 29 to January 3 are holidays, see get_holiday_names.
 
     Returns a dict {date: assigned_hours, ...} for each date in the range,
     or an empty dict if no feasible solution is found.
@@ -117,15 +168,32 @@ def plan_workdays_multiple_months(
 
     # Generate the overall date range
     date_list = generate_date_list(start_year, start_month, end_year, end_month)
-    holiday_set = get_japanese_holidays_in_range(start_year, start_month, end_year, end_month)
+    holiday_set = get_holidays_in_range(start_year, start_month, end_year, end_month, aist_rule)
 
-    disabled_days = _only_planned_days("disabled", disabled_days, date_list[0], date_list[-1])
-    forced_days = _only_planned_days("forced", forced_days, date_list[0], date_list[-1])
+    disabled_days = _only_planned_days("disabled", disabled_days, date_list[0], date_list[-1], notify)
+    forced_days = _only_planned_days("forced", forced_days, date_list[0], date_list[-1], notify)
 
     conflicts = sorted(forced_days & disabled_days)
     if conflicts:
-        print("[!] These days are both forced and disabled: "
-              + ", ".join(str(d) for d in conflicts))
+        notify("[!] These days are both forced and disabled: "
+               + ", ".join(str(d) for d in conflicts))
+        return {}
+
+    # Forcing a day overrides weekends and holidays
+    all_ym = sorted({(d.year, d.month) for d in date_list})
+    allowed_days = {ym: [] for ym in all_ym}
+    for d in date_list:
+        if d in forced_days or not (
+            d.weekday() >= 5 or  # Sat=5, Sun=6
+            d in holiday_set or
+            d in disabled_days
+        ):
+            allowed_days[(d.year, d.month)].append(d)
+
+    problems = _find_problems(allowed_days, forced_days, workdays)
+    if problems:
+        for problem in problems:
+            notify(problem)
         return {}
 
     # Prepare the LP problem
@@ -139,16 +207,9 @@ def plan_workdays_multiple_months(
     hours = {}
 
     for d in date_list:
-        # Forcing a day overrides weekends and holidays
-        feasible = d in forced_days or not (
-            d.weekday() >= 5 or  # Sat=5, Sun=6
-            d in holiday_set or
-            d in disabled_days
-        )
-
         var_name = d.isoformat()
         yes_no[d] = pulp.LpVariable(f"yes_no_{var_name}", cat=pulp.LpBinary)
-        if not feasible:
+        if d not in allowed_days[(d.year, d.month)]:
             prob += (yes_no[d] == 0, f"ForceZero_{d}")
 
         hours[d] = pulp.LpVariable(
@@ -158,7 +219,6 @@ def plan_workdays_multiple_months(
         )
 
     # Constraint 1: Exactly `workdays` workdays per month
-    all_ym = sorted(list({(d.year, d.month) for d in date_list}))
     for (y, m) in all_ym:
         dates_in_month = [d for d in date_list if (d.year, d.month) == (y, m)]
         prob += (
@@ -203,24 +263,26 @@ def plan_workdays_multiple_months(
         prob.solve(pulp.PULP_CBC_CMD(msg=0, timeLimit=seconds, warmStart=warm_start))
         if prob.sol_status not in (pulp.LpSolutionOptimal, pulp.LpSolutionIntegerFeasible):
             return None, False
-        found = {d: round(pulp.value(hours[d]) or 0.0, 2) for d in date_list}
+        # Adding 0.0 turns a rounded -0.0 into 0.0
+        found = {d: round(pulp.value(hours[d]) or 0.0, 2) + 0.0 for d in date_list}
         return found, prob.sol_status == pulp.LpSolutionOptimal
 
     if want_overtime:
-        print(f"Looking for the best plan (can take up to {2 * SOLVE_SECONDS} seconds)...")
+        notify(f"Looking for the best plan (can take up to {2 * SOLVE_SECONDS} seconds)...")
 
     # Step 1: the total hours decide first
     schedule, best_hours = solve(total_hours)
     if schedule is None:
         if prob.status == pulp.LpStatusInfeasible:
-            print("[!] No feasible solution found: these rules cannot all be met.")
+            notify("[!] No feasible solution found: these rules cannot all be met.")
         else:
-            print("[!] No plan found within the time limit. Try fewer months.")
+            notify("[!] No plan found within the time limit. Try fewer months.")
         return {}
 
     # Step 2: keep that total, and pick as many favored days as possible.
     # Each favored day is settled before the next, less wanted one.
-    total = sum(schedule.values())
+    # The hours in schedule are rounded, so their sum could be out of reach.
+    total = pulp.value(total_hours)
     if want_overtime:
         prob += (total_hours >= total - 0.001, "KeepTotalHours")
     else:
@@ -240,12 +302,179 @@ def plan_workdays_multiple_months(
         prob += (day_count >= picked, f"KeepFavored_{weekday}")
 
     if not best_hours:
-        print("[!] Time limit reached: this plan follows all rules, but a few more hours may be possible.")
+        notify("[!] Time limit reached: this plan follows all rules, but a few "
+               f"{'more' if want_overtime else 'fewer'} hours may be possible.")
     elif not best_days:
-        print("[!] Time limit reached: the total hours are the best possible, "
-              "but more of your favored days may be possible.")
+        notify("[!] Time limit reached: the total hours are the best possible, "
+               "but more of your favored days may be possible.")
 
     return schedule
+
+def _short_dates(days):
+    """Write dates in the short form that can also be typed, like '2026-10-5,6,11-9'."""
+    parts = []
+    previous = None
+    for d in sorted(days):
+        if previous is None or d.year != previous.year:
+            parts.append(f"{d.year}-{d.month}-{d.day}")
+        elif d.month != previous.month:
+            parts.append(f"{d.month}-{d.day}")
+        else:
+            parts.append(str(d.day))
+        previous = d
+    return ",".join(parts)
+
+def _can_meet(rules, date_list, usable_days, workdays, prior_hours):
+    """
+    Return whether some plan meets all the given rules (see find_conflict).
+    Only the days are chosen: if a plan exists, one with the shortest workdays does.
+    """
+    prob = pulp.LpProblem("Feasibility", pulp.LpMinimize)
+    prob += 0
+    yes_no = {d: pulp.LpVariable(f"yes_no_{d.isoformat()}", cat=pulp.LpBinary) for d in date_list}
+    for d in date_list:
+        if d not in usable_days:
+            prob += yes_no[d] == 0
+
+    counted_hours = {}
+    for _, kind, value in rules:
+        if kind == "prior":
+            counted_hours = prior_hours
+        elif kind == "month":
+            prob += pulp.lpSum(yes_no[d] for d in date_list if (d.year, d.month) == value) == workdays
+        else:
+            prob += yes_no[value] == (1 if kind == "forced" else 0)
+
+    for offset in range(-6, len(date_list)):
+        first = date_list[0] + datetime.timedelta(days=offset)
+        window = [first + datetime.timedelta(days=i) for i in range(7)]
+        free_hours = MAX_WEEKLY_HOURS - sum(counted_hours.get(d, 0) for d in window if d < date_list[0])
+        room = int(max(0, free_hours) / MIN_DAILY_HOURS + 1e-9)
+        prob += pulp.lpSum(yes_no[d] for d in window if d in yes_no) <= room
+
+    prob.solve(pulp.PULP_CBC_CMD(msg=0))
+    return prob.status == pulp.LpStatusOptimal
+
+def find_conflict(
+    start_year, start_month, end_year, end_month,
+    disabled_days=None, forced_days=None, workdays=10, prior_hours=None, aist_rule=True
+):
+    """
+    Find the date from which no plan is possible, and the rules that clash there.
+
+    The rules are put in order of time: the hours worked before the start, the
+    workdays of each month (from its first day) and the forced and disabled days.
+    Then the first half of them is checked. If a plan is possible with those, the
+    first 75% is checked, otherwise the first 25%, and so on until one rule is
+    left that makes the difference. Weekends, holidays and the limit of 28 hours
+    in 7 days always apply.
+
+    Returns None if a plan is possible, otherwise a dict:
+    - 'day': the date from which no plan is possible
+    - 'disabled', 'forced': the clashing days, and 'months': [(year, month), ...]
+      whose workdays clash. Changing any one of the clashing rules resolves it.
+    - 'prior': whether the hours worked before the start are part of the clash
+    - 'message': the explanation for the user
+    """
+    date_list = generate_date_list(start_year, start_month, end_year, end_month)
+    start, end = date_list[0], date_list[-1]
+    holiday_set = get_holidays_in_range(start_year, start_month, end_year, end_month, aist_rule)
+    disabled_days = {d for d in disabled_days or () if start <= d <= end}
+    forced_days = {d for d in forced_days or () if start <= d <= end}
+    prior_hours = prior_hours or {}
+    # A forced weekend or holiday stays usable without its rule, so that leaving
+    # rules out can only make planning easier. The halving relies on that.
+    usable_days = {d for d in date_list if d in forced_days or not (d.weekday() >= 5 or d in holiday_set)}
+
+    # (date it starts to matter, kind, value)
+    rules = [(d, "month", (d.year, d.month)) for d in date_list if d.day == 1]
+    rules += [(d, "disabled", d) for d in disabled_days] + [(d, "forced", d) for d in forced_days]
+    if any(prior_hours.values()):
+        rules.append((start - datetime.timedelta(days=1), "prior", None))
+    rules.sort(key=lambda rule: (rule[0], rule[1] != "month"))
+
+    def possible(some_rules):
+        return _can_meet(some_rules, date_list, usable_days, workdays, prior_hours)
+
+    if possible(rules):
+        return None
+
+    # From the start: the first `low` rules are possible, the first `high` are not
+    low, high = 0, len(rules)
+    while high - low > 1:
+        middle = (low + high) // 2
+        if possible(rules[:middle]):
+            low = middle
+        else:
+            high = middle
+    rules = rules[:high]
+    day = max(start, rules[-1][0])
+
+    # The same from the end, to leave out early rules that play no part
+    low, high = 0, len(rules)
+    while high - low > 1:
+        middle = (low + high) // 2
+        if possible(rules[middle:]):
+            high = middle
+        else:
+            low = middle
+    rules = rules[low:]
+
+    # Leave out the others that play no part, one by one
+    for rule in list(rules):
+        others = [other for other in rules if other != rule]
+        if not possible(others):
+            rules = others
+
+    conflict = {"day": day, "prior": any(kind == "prior" for _, kind, _ in rules)}
+    for kind, name in (("month", "months"), ("disabled", "disabled"), ("forced", "forced")):
+        conflict[name] = [value for _, rule_kind, value in rules if rule_kind == kind]
+    clashing = []
+    if conflict["prior"]:
+        clashing.append(f"{sum(prior_hours.values()):g} hours before the start")
+    clashing += [f"{workdays} workdays in {y}-{m:02d}" for y, m in conflict["months"]]
+    clashing += [f"{name} {_short_dates(conflict[name])}" for name in ("disabled", "forced") if conflict[name]]
+    if day == start:
+        when = f"Impossible from the first day, {day}."
+    else:
+        when = f"Possible up to {day - datetime.timedelta(days=1)}, impossible from {day}."
+    if len(rules) == 1:
+        why = f"This cannot be met: {clashing[0]}."
+    else:
+        why = f"These clash: {'; '.join(clashing)}. Change at least one of them."
+    conflict["message"] = f"[!] {when} {why}"
+    return conflict
+
+def check_plan(plan, workdays, disabled_days=(), forced_days=(), prior_hours=None, aist_rule=True):
+    """Return messages for the rules that a plan {date: hours} does not follow."""
+    problems = []
+    days = sorted(plan)
+    holiday_set = get_holidays_in_range(days[0].year, days[0].month, days[-1].year, days[-1].month, aist_rule)
+    worked = {d for d in days if plan[d] > 0}
+    for (y, m) in sorted({(d.year, d.month) for d in days}):
+        count = sum(1 for d in worked if (d.year, d.month) == (y, m))
+        if count != workdays:
+            problems.append(f"[!] {y}-{m:02d} has {count} workdays, not {workdays}.")
+    for wrong, text in (
+        ({d for d in worked if not MIN_DAILY_HOURS <= plan[d] <= MAX_DAILY_HOURS},
+         f"Not between {MIN_DAILY_HOURS} and {MAX_DAILY_HOURS} hours"),
+        ({d for d in worked - set(forced_days) if d.weekday() >= 5 or d in holiday_set},
+         "Work on a weekend or holiday that is not forced"),
+        (worked & set(disabled_days), "Work on a disabled day"),
+        (set(forced_days) - worked, "No work on a forced day"),
+    ):
+        if wrong:
+            problems.append(f"[!] {text}: {_short_dates(wrong)}.")
+    all_hours = {**(prior_hours or {}), **plan}
+    for offset in range(-6, len(days)):
+        first = days[0] + datetime.timedelta(days=offset)
+        window = [first + datetime.timedelta(days=i) for i in range(7)]
+        total = sum(all_hours.get(d, 0) for d in window)
+        # The hours are rounded, so allow a small difference
+        if total > MAX_WEEKLY_HOURS + 0.02 and any(d in worked for d in window):
+            problems.append(f"[!] {total:g} hours in the 7 days from {first}, more than {MAX_WEEKLY_HOURS}.")
+            break
+    return problems
 
 def _year_for(month, day, current_year, start, end):
     """
@@ -267,6 +496,9 @@ def _year_for(month, day, current_year, start, end):
     if planned_years and current_year not in planned_years:
         return planned_years[0]
     if current_year is None:
+        if start is not None and (month, day) == (2, 29) and not any(
+                calendar.isleap(year) for year in range(start.year, end.year + 1)):
+            raise ValueError("The planned months have no February 29")
         raise ValueError(f"'{month}-{day}' is not in the planned months; add the year (YYYY-{month}-{day})")
     return current_year
 
@@ -358,10 +590,11 @@ def prompt_day_changes(label, example, current, start, end):
             print(f"Cleared all {label} days.")
             continue
         try:
-            return kept, parse_short_date_input(line, start, end)
+            added = parse_short_date_input(line, start, end)
+            return kept, _only_planned_days(label, added, start, end)
         except ValueError as e:
             print(f"Error parsing '{line}': {e}")
-            print("Please re-enter the entire list of dates correctly.\n")
+            print("Nothing from this line was added. Please correct it and enter it again.\n")
 
 def parse_prior_hours(line: str, start: datetime.date) -> dict:
     """
@@ -385,6 +618,13 @@ def parse_prior_hours(line: str, start: datetime.date) -> dict:
         result[day] = worked
     return result
 
+def _check_prior_hours(prior_hours, notify=print):
+    """Warn if the hours already worked are over the limit for 7 days on their own."""
+    worked = sum(prior_hours.values())
+    if worked > MAX_WEEKLY_HOURS:
+        notify(f"[!] {worked:g} hours before the start is already over the {MAX_WEEKLY_HOURS}-hour limit, "
+               "so the first days of the plan stay free.")
+
 def prompt_prior_hours(start: datetime.date) -> dict:
     """Prompt until the user gives valid hours worked just before 'start', or presses Enter."""
     first = start - datetime.timedelta(days=6)
@@ -393,9 +633,12 @@ def prompt_prior_hours(start: datetime.date) -> dict:
         line = input(f"Hours already worked from {first} to {last} "
                      f"(eg '{last.day - 1}=7.75,{last.day}=7.75') [default: none]: ").strip()
         try:
-            return parse_prior_hours(line, start)
+            prior_hours = parse_prior_hours(line, start)
         except ValueError as e:
             print(f"Error parsing '{line}': {e}")
+            continue
+        _check_prior_hours(prior_hours)
+        return prior_hours
 
 def parse_favored_days(line: str) -> list:
     """
@@ -448,6 +691,7 @@ def display_schedule(
          - Type  (weekend, holiday, forbidden, forced, working, free)
          - Hours
          - Sum_of_next_7d
+         - Remark (name of the holiday, also if it is a workday)
 
       2) A color-coded monthly calendar view.
     """
@@ -456,7 +700,7 @@ def display_schedule(
     if forced_days is None:
         forced_days = set()
 
-    holiday_set = get_japanese_holidays_in_range(start_year, start_month, end_year, end_month)
+    holiday_set = get_holidays_in_range(start_year, start_month, end_year, end_month)
 
     # Colors
     COLOR_LIGHT_BLUISH_GREEN = "\033[38;5;86m"  # forced
@@ -496,8 +740,8 @@ def display_schedule(
     date_list_sorted = sorted(date_list)
     weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
-    print("Date        WkDay    Type     Hours  Sum_of_next_7d")
-    print("-----------------------------------------------------")
+    print("Date        WkDay    Type     Hours  Sum_of_next_7d  Remark")
+    print("-------------------------------------------------------------")
 
     for d in date_list_sorted:
         end_d = d + datetime.timedelta(days=6)
@@ -513,6 +757,8 @@ def display_schedule(
             f"{hrs:5.2f}   "
             f"{sum_7d:5.2f}"
         )
+        if d in holiday_set:
+            row += f"{'':11}{get_holiday_names(d.year)[d]}"
         print(row)
 
     # Calendar
@@ -555,7 +801,7 @@ def display_schedule(
     legend = {
         "working": ( get_color("working"), "Working (Scheduled normal workdays)"),
         "weekend": ( get_color("weekend"), "Weekend (Saturdays and Sundays)"),
-        "holiday": (get_color( "holiday"), "Holiday (National holidays)"),
+        "holiday": (get_color( "holiday"), "Holiday (National holidays and AIST New Year holidays)"),
         "forbidden": ( get_color("forbidden"), "Forbidden (User-disabled days)"),
         "forced": (get_color("forced"), "Forced (User-mandated workdays)"),
         "free": ( get_color("free"), "Free (Non-working days)"),
@@ -601,8 +847,9 @@ def main():
         if duration<1 or _add_months(sy, sm, duration - 1)[0] > MAX_YEAR:
             raise ValueError
     except ValueError:
-        duration=2
-        print("Invalid. Using default: 2 months.")
+        # Only one month is left when starting in the last supported month
+        duration = 2 if _add_months(sy, sm, 1)[0] <= MAX_YEAR else 1
+        print(f"Invalid. Using {duration} month{'s' if duration > 1 else ''}.")
 
     # compute end
     ey, em = _add_months(sy, sm, duration - 1)
@@ -613,12 +860,14 @@ def main():
 
     # Overtime?
     ot_pref = input("Maximize overtime? (y/n) [n]: ")
-    want_overtime = (ot_pref.lower()=="y")
+    want_overtime = (ot_pref.strip().lower()=="y")
     
     # Number of workdays
     wd_pref = input("Number of workdays per month (Master's: 10, PhD: 12) [default: 10]: ")
     try:
         workdays = int(wd_pref) if wd_pref.strip() else 10
+        if not 1 <= workdays <= MAX_WORKDAYS:
+            raise ValueError
         if workdays == 10:
             print("10 workdays selected (Master's student).")
         elif workdays == 12:
@@ -627,12 +876,18 @@ def main():
             print(f"{workdays} workdays selected (neither Master's nor PhD default).")
     except ValueError:
         workdays = 10
-        print("Invalid input. Using default: 10 workdays (Master's student).")
+        print(f"Invalid input (should be 1..{MAX_WORKDAYS}). Using default: 10 workdays (Master's student).")
 
     favored_days = prompt_favored_days()
 
     # Hours worked just before the plan count towards its first 7-day windows
     prior_hours = prompt_prior_hours(start_date)
+
+    def explain_conflict(disabled_days, forced_days):
+        """Tell from which date the plan is impossible, and why."""
+        conflict = find_conflict(sy, sm, ey, em, disabled_days, forced_days, workdays, prior_hours)
+        if conflict:
+            print(conflict["message"])
 
     # 1) Solve w/ no forced or disabled => initial
     schedule_init = plan_workdays_multiple_months(
@@ -646,6 +901,7 @@ def main():
     )
     if not schedule_init:
         print("No valid schedule found even with no forced/disabled.")
+        explain_conflict(set(), set())
     else:
         print("\n=== Initial schedule (no forced/disabled) ===")
         display_schedule(schedule_init, sy, sm, ey, em,
@@ -654,7 +910,7 @@ def main():
     ans = input("Do you want to add forced or disabled working day constraints (y/n) [n]: ").strip()
     if ans.lower() != "y":
        print("Done. Exiting.")
-       exit(0)
+       return
     # loop editing constraints
     disabled_days = set()
     forced_days = set()
@@ -682,6 +938,7 @@ def main():
         )
         if not schedule:
             print("No valid schedule with these constraints.")
+            explain_conflict(disabled_days, forced_days)
         else:
             display_schedule(schedule, sy, sm, ey, em,
                             disabled_days=disabled_days,
